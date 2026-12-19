@@ -15,6 +15,9 @@ config.json
 usage.json
 tests/*.json
 
+# Watchdog runtime logs
+scripts/logs/
+
 # One-off scripts that embed real local/upstream keys
 tests/append_keys.py
 tests/burst_16.py
