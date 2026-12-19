@@ -10,24 +10,188 @@ Key lifecycle:
 from __future__ import annotations
 
 import asyncio
+import datetime as _dt
+import json
 import random
 import time
 from threading import Lock
-from typing import AsyncGenerator, Dict, List, Optional, Tuple
+from typing import Any, AsyncGenerator, Dict, List, Optional, Tuple
 
 import httpx
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from .config import ApiKey, Config, ModelMapping, Upstream, load_config
+from .config import ApiKey, Config, ModelMapping, Upstream, load_config, CONFIG_DIR
 
 
 app = FastAPI(title="transmymodels", docs_url=None, redoc_url=None, openapi_url=None)
 
-HTTP_TIMEOUT = httpx.Timeout(connect=10.0, read=300.0, write=60.0, pool=10.0)
+HTTP_TIMEOUT = httpx.Timeout(connect=6.0, read=300.0, write=60.0, pool=10.0)
+
+# Shared keep-alive pool per upstream base_url. Reusing one AsyncClient across
+# requests avoids a fresh TCP+TLS handshake on every call (the edge resets a
+# small share of brand-new handshakes, which previously showed up as intermittent
+# ConnectError / SSL-EOF and ultimately 502s after key rotation was exhausted).
+CLIENT_LIMITS = httpx.Limits(
+    max_connections=32, max_keepalive_connections=16, keepalive_expiry=30.0
+)
 
 # Status codes that mean "this key is bad" (not upstream outage, not rate limit).
-KEY_BAD_STATUS = {401, 403}
+# 402 = Payment Required: key is out of balance / quota.
+KEY_BAD_STATUS = {401, 402, 403}
+
+# Some upstream resources behind the same model slug intermittently claim that
+# function calling is unsupported. Retry that exact capability-shaped 400 on
+# another configured key before returning it to the client.
+FUNCTION_CALLING_UNSUPPORTED = b"does not support function calling"
+
+# ---------- usage metering & pricing ----------
+# Rates are CNY per 1,000,000 tokens.
+# Peak: Mon-Fri 09:00-12:00 and 14:00-18:00. Every other window (weekends,
+# weekday nights, midday 12:00-14:00) is off-peak at half the peak price.
+RATES_PEAK = {"input": 2.0, "output": 8.0, "cached": 0.04}
+RATES_OFFPEAK = {"input": 1.0, "output": 4.0, "cached": 0.02}
+USAGE_PATH = CONFIG_DIR / "usage.json"
+
+_usage_lock = Lock()
+
+
+def _price_window(now: _dt.datetime) -> Tuple[str, Dict[str, float]]:
+    if now.weekday() >= 5:
+        return "offpeak", RATES_OFFPEAK
+    t = now.hour + now.minute / 60
+    if (9 <= t < 12) or (14 <= t < 18):
+        return "peak", RATES_PEAK
+    return "offpeak", RATES_OFFPEAK
+
+
+def _extract_tokens(usage: dict) -> Dict[str, int]:
+    """Normalize the upstream usage object into input / output / cached buckets."""
+    prompt = int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
+    completion = int(usage.get("completion_tokens") or usage.get("output_tokens") or 0)
+    details = usage.get("prompt_tokens_details") or {}
+    input_details = usage.get("input_tokens_details") or {}
+    cached = int(
+        details.get("cached_tokens")
+        or usage.get("prompt_cache_hit_tokens")
+        or input_details.get("cached_tokens")
+        or 0
+    )
+    cached = min(cached, prompt)
+    reasoning = int((usage.get("completion_tokens_details") or {}).get("reasoning_tokens") or 0)
+    return {
+        "input": prompt - cached,
+        "output": completion,
+        "cached": cached,
+        "prompt_tokens": prompt,
+        "completion_tokens": completion,
+        "reasoning_tokens": reasoning,
+    }
+
+
+def _load_usage() -> dict:
+    if USAGE_PATH.exists():
+        try:
+            return json.loads(USAGE_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return {
+        "cumulative": {"input": 0, "output": 0, "cached": 0, "requests": 0},
+        "cost": {"input": 0.0, "output": 0.0, "cached": 0.0, "total": 0.0},
+    }
+
+
+def _save_usage(data: dict) -> None:
+    USAGE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    USAGE_PATH.write_text(
+        json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8"
+    )
+
+
+def _record_usage(usage_obj: Optional[dict], model: str) -> dict:
+    """Persist this request's tokens and return the record attached to the response."""
+    now = _dt.datetime.now()
+    window, rates = _price_window(now)
+    record: Dict[str, Any] = {
+        "model": model,
+        "window": window,
+        "rates": {
+            "input": rates["input"],
+            "output": rates["output"],
+            "cached": rates["cached"],
+            "unit": "CNY per 1M tokens",
+            "note": "off-peak: half price",
+        },
+        "this_request": None,
+        "cumulative": None,
+        "cost": {"this_request": None, "history": None},
+    }
+    if not usage_obj:
+        return record
+
+    tok = _extract_tokens(usage_obj)
+    cost = {
+        "input": tok["input"] / 1e6 * rates["input"],
+        "output": tok["output"] / 1e6 * rates["output"],
+        "cached": tok["cached"] / 1e6 * rates["cached"],
+    }
+    cost["total"] = cost["input"] + cost["output"] + cost["cached"]
+
+    with _usage_lock:
+        data = _load_usage()
+        cum = data["cumulative"]
+        cum["input"] += tok["input"]
+        cum["output"] += tok["output"]
+        cum["cached"] += tok["cached"]
+        cum["requests"] += 1
+        ch = data["cost"]
+        ch["input"] += cost["input"]
+        ch["output"] += cost["output"]
+        ch["cached"] += cost["cached"]
+        ch["total"] += cost["total"]
+        _save_usage(data)
+
+    record["this_request"] = tok
+    record["cumulative"] = dict(cum)
+    record["cost"]["this_request"] = {k: round(v, 6) for k, v in cost.items()}
+    record["cost"]["history"] = {k: round(v, 6) for k, v in ch.items()}
+    print(
+        f"[transmymodels] usage model={model} window={window} "
+        f"tokens(in={tok['input']},out={tok['output']},cached={tok['cached']}) "
+        f"cost(this={cost['total']:.6f}, history={ch['total']:.6f}) "
+        f"cumulative(in={cum['input']},out={cum['output']},cached={cum['cached']},"
+        f"req={cum['requests']})",
+        flush=True,
+    )
+    return record
+
+# Moonshot/Kimi uses a strict pre-2019 JSON Schema reader: a node containing
+# `$ref` plus any sibling keyword is rejected. Codex tool definitions contain
+# this shape in generated `$defs.__schemaN` entries. The draft-07-compatible
+# equivalent moves `$ref` into `allOf` and leaves the siblings in place.
+_SCHEMA_MAP_KEYS = frozenset({
+    "properties",
+    "patternProperties",
+    "$defs",
+    "definitions",
+    "dependentSchemas",
+    "dependencies",
+})
+_SCHEMA_ARRAY_KEYS = frozenset({"allOf", "anyOf", "oneOf", "prefixItems"})
+_SCHEMA_SINGLE_KEYS = frozenset({
+    "items",
+    "additionalItems",
+    "unevaluatedItems",
+    "then",
+    "else",
+    "if",
+    "contains",
+    "not",
+    "additionalProperties",
+    "unevaluatedProperties",
+    "propertyNames",
+    "contentSchema",
+})
 
 # How long to wait before re-enabling disabled keys automatically.
 RETRY_INTERVAL_SEC = 3600
@@ -65,10 +229,105 @@ def _disabled_count() -> int:
         return sum(1 for st in _key_state.values() if not st["enabled"])
 
 
+# base_url -> shared AsyncClient (keep-alive pool). Auth headers are passed
+# per request, so one client safely serves all rotated keys.
+_clients: Dict[str, httpx.AsyncClient] = {}
+_client_lock = Lock()
+
+
+def _get_client(base_url: str) -> httpx.AsyncClient:
+    with _client_lock:
+        client = _clients.get(base_url)
+        if client is None or client.is_closed:
+            client = httpx.AsyncClient(timeout=HTTP_TIMEOUT, limits=CLIENT_LIMITS)
+            _clients[base_url] = client
+        return client
+
+
+async def _close_clients() -> None:
+    with _client_lock:
+        clients = list(_clients.values())
+        _clients.clear()
+    for client in clients:
+        await client.aclose()
+
+
 def _choose_keys(upstream: Upstream) -> List[ApiKey]:
     """Return enabled keys; if all are disabled, return all (probe the oldest)."""
     enabled = [k for k in upstream.api_keys if _is_enabled(k.key)]
     return enabled or list(upstream.api_keys)
+
+
+def _should_retry_with_other_key(status_code: int, body: bytes) -> bool:
+    if status_code in KEY_BAD_STATUS:
+        return True
+    return (
+        status_code == 400
+        and FUNCTION_CALLING_UNSUPPORTED in body.lower()
+    )
+
+
+def _wrap_ref_siblings(schema: Any) -> int:
+    """Move every `$ref` with siblings into an `allOf` branch.
+
+    The walk is deliberately limited to JSON Schema-valued keywords so a
+    literal `$ref` inside `default`, `examples`, `enum`, or `const` is left
+    untouched.
+    """
+    rewritten = 0
+
+    if isinstance(schema, list):
+        for item in schema:
+            rewritten += _wrap_ref_siblings(item)
+        return rewritten
+
+    if not isinstance(schema, dict):
+        return 0
+
+    ref = schema.get("$ref")
+    if isinstance(ref, str) and len(schema) > 1:
+        del schema["$ref"]
+        branch = {"$ref": ref}
+        existing = schema.get("allOf")
+        if isinstance(existing, list):
+            existing.append(branch)
+        else:
+            schema["allOf"] = [branch]
+        rewritten += 1
+
+    for key, value in list(schema.items()):
+        if key in {"default", "examples", "enum", "const"} or key.startswith("x-"):
+            continue
+        if key in _SCHEMA_MAP_KEYS and isinstance(value, dict):
+            rewritten += _wrap_ref_siblings(list(value.values()))
+        elif key in _SCHEMA_ARRAY_KEYS and isinstance(value, list):
+            rewritten += _wrap_ref_siblings(value)
+        elif key in _SCHEMA_SINGLE_KEYS:
+            rewritten += _wrap_ref_siblings(value)
+
+    return rewritten
+
+
+def _sanitize_moonshot_chat_tools(body: dict) -> int:
+    """Normalize function schemas before sending Kimi/Moonshot requests."""
+    model = str(body.get("model") or "").lower()
+    if "kimi" not in model and "moonshot" not in model:
+        return 0
+
+    tools = body.get("tools")
+    if not isinstance(tools, list):
+        return 0
+
+    rewritten = 0
+    for tool in tools:
+        if not isinstance(tool, dict):
+            continue
+        function = tool.get("function")
+        if isinstance(function, dict) and "parameters" in function:
+            rewritten += _wrap_ref_siblings(function["parameters"])
+        if "parameters" in tool:
+            rewritten += _wrap_ref_siblings(tool["parameters"])
+    return rewritten
 
 
 # ---------- auth + routing ----------
@@ -110,11 +369,23 @@ async def _proxy_upstream(
     want_stream = bool(body.get("stream"))
 
     body["model"] = mapping.upstream_model
+    if want_stream:
+        # Ask the upstream to emit a final usage chunk so we can meter it.
+        body.setdefault("stream_options", {})
+        body["stream_options"]["include_usage"] = True
+    normalized = _sanitize_moonshot_chat_tools(body)
+    if normalized:
+        print(
+            f"[transmymodels] normalized {normalized} Kimi/Moonshot schema node(s)",
+            flush=True,
+        )
     url = upstream.base_url.rstrip("/") + path
     accept = request.headers.get("accept", "application/json")
 
     last_response: Optional[Response] = None
+    last_error: Optional[str] = None
     tried = set()
+    client = _get_client(upstream.base_url)
 
     for _ in range(len(candidates)):
         pool = [k for k in keys if k not in tried]
@@ -131,50 +402,124 @@ async def _proxy_upstream(
         }
 
         if not want_stream:
-            async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
+            try:
                 r = await client.post(url, json=body, headers=headers)
-            if r.status_code in KEY_BAD_STATUS:
-                _disable_key(chosen)
+            except httpx.HTTPError as e:
+                # transient network/upstream issue for this key; try another one
+                last_error = f"{type(e).__name__}: {str(e)[:80]}"
+                print(
+                    f"[transmymodels] key ...{chosen[-6:]} model={mapping.upstream_model} "
+                    f"NET {last_error}", flush=True,
+                )
                 continue
-            return Response(
-                content=r.content,
-                status_code=r.status_code,
-                media_type=r.headers.get("content-type", "application/json"),
-            )
+            if _should_retry_with_other_key(r.status_code, r.content):
+                if r.status_code in KEY_BAD_STATUS:
+                    _disable_key(chosen)
+                    last_error = f"HTTP {r.status_code}"
+                    print(
+                        f"[transmymodels] key ...{chosen[-6:]} model={mapping.upstream_model} "
+                        f"disabled HTTP {r.status_code}", flush=True,
+                    )
+                else:
+                    last_response = Response(
+                        content=r.content,
+                        status_code=r.status_code,
+                        media_type=r.headers.get("content-type", "application/json"),
+                    )
+                continue
+            media_type = r.headers.get("content-type", "application/json")
+            # Account for this request's tokens locally; the upstream response
+            # body is forwarded unchanged so no extra fields leak into the context.
+            try:
+                body_out = r.json()
+                if isinstance(body_out, dict):
+                    _record_usage(body_out.get("usage"), mapping.upstream_model)
+            except Exception:
+                pass
+            return Response(content=r.content, status_code=r.status_code, media_type=media_type)
 
-        # Streaming: open a client that lives inside the generator.
-        client = httpx.AsyncClient(timeout=HTTP_TIMEOUT)
+        # Streaming: reuse the shared pool; the response (not the client) is
+        # released back to the pool when the stream ends or the client disconnects.
         try:
             req = client.build_request("POST", url, json=body, headers=headers)
             resp = await client.send(req, stream=True)
-        except (httpx.ConnectError, httpx.ConnectTimeout):
-            await client.aclose()
+        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout,
+                httpx.ReadError, httpx.RemoteProtocolError, httpx.WriteTimeout,
+                httpx.PoolTimeout) as e:
+            # upstream hung / dropped before response headers; try another key
+            last_error = f"{type(e).__name__}: {str(e)[:80]}"
+            print(
+                f"[transmymodels] key ...{chosen[-6:]} model={mapping.upstream_model} "
+                f"STREAM NET {last_error}", flush=True,
+            )
             continue
 
-        if resp.status_code in KEY_BAD_STATUS:
+        if resp.status_code in KEY_BAD_STATUS or resp.status_code == 400:
+            response_body = await resp.aread()
+            media_type = resp.headers.get("content-type", "application/json")
+            if _should_retry_with_other_key(resp.status_code, response_body):
+                if resp.status_code in KEY_BAD_STATUS:
+                    _disable_key(chosen)
+                    last_error = f"HTTP {resp.status_code}"
+                else:
+                    last_response = Response(
+                        content=response_body,
+                        status_code=resp.status_code,
+                        media_type=media_type,
+                    )
+                await resp.aclose()
+                continue
+            if resp.status_code == 400:
+                await resp.aclose()
+                return Response(
+                    content=response_body,
+                    status_code=resp.status_code,
+                    media_type=media_type,
+                )
             _disable_key(chosen)
+            last_error = f"HTTP {resp.status_code}"
             await resp.aclose()
-            await client.aclose()
             continue
 
         media_type = resp.headers.get("content-type", "text/event-stream")
         status = resp.status_code
 
-        async def gen(resp=resp, client=client) -> AsyncGenerator[bytes, None]:
+        async def gen(resp=resp) -> AsyncGenerator[bytes, None]:
+            captured: dict = {}
+            buf = b""
             try:
                 async for chunk in resp.aiter_raw():
+                    buf += chunk
+                    while b"\n" in buf:
+                        line, buf = buf.split(b"\n", 1)
+                        line = line.strip()
+                        if not line.startswith(b"data:"):
+                            continue
+                        payload = line[5:].strip()
+                        if not payload or payload == b"[DONE]":
+                            continue
+                        try:
+                            obj = json.loads(payload)
+                            if isinstance(obj, dict) and obj.get("usage"):
+                                captured = obj["usage"]
+                        except Exception:
+                            pass
                     yield chunk
             except (httpx.ReadError, httpx.RemoteProtocolError,
                     httpx.ReadTimeout, asyncio.CancelledError):
-                pass  # client disconnected or upstream dropped; normal
+                pass  # client disconnected or upstream dropped mid-stream
             finally:
                 await resp.aclose()
-                await client.aclose()
+                # shared client stays open; its connection returns to the pool
+            # Account locally only; do not append an extra chunk to the stream.
+            _record_usage(captured or None, mapping.upstream_model)
 
         return StreamingResponse(gen(), status_code=status, media_type=media_type)
 
     return last_response or JSONResponse(
-        {"error": {"message": "all upstream keys failed"}}, status_code=502
+        {"error": {"message": "all upstream keys failed",
+                   "detail": last_error or "see server log"}},
+        status_code=502,
     )
 
 
@@ -190,6 +535,11 @@ async def _startup_retry_loop():
                 print(f"[transmymodels] retry: re-enabled {n} disabled key(s)", flush=True)
 
     asyncio.create_task(loop())
+
+
+@app.on_event("shutdown")
+async def _shutdown_clients():
+    await _close_clients()
 
 
 # ---------- routes ----------

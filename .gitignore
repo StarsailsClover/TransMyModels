@@ -8,3 +8,21 @@ dist/
 venv/
 .env
 *.log
+
+# Never commit real credentials, probe outputs, or config backups
+backups/
+config.json
+usage.json
+tests/*.json
+
+# One-off scripts that embed real local/upstream keys
+tests/append_keys.py
+tests/burst_16.py
+tests/burst_gateway.py
+tests/compare_handshake.py
+tests/probe_batch7.py
+tests/replace_pool_and_remap.py
+tests/_apply_replace.py
+tests/_build_candidates33.py
+tests/prune_keys.py
+tests/drop_dead_keys.py
