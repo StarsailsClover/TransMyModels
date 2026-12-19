@@ -13,6 +13,7 @@ import asyncio
 import datetime as _dt
 import json
 import random
+import sys
 import time
 from threading import Lock
 from typing import Any, AsyncGenerator, Dict, List, Optional, Tuple
@@ -54,6 +55,41 @@ RATES_OFFPEAK = {"input": 1.0, "output": 4.0, "cached": 0.02}
 USAGE_PATH = CONFIG_DIR / "usage.json"
 
 _usage_lock = Lock()
+
+# ANSI palette for the console usage block; colors are stripped when output
+# is redirected to a file or otherwise not a TTY.
+_ANSI = {
+    "reset": "\033[0m", "cyan": "\033[36m", "gray": "\033[90m",
+    "white": "\033[97m", "bold": "\033[1m", "yellow": "\033[33m",
+    "green": "\033[32m", "red": "\033[31m",
+}
+_WINDOW_LABEL = {"peak": "峰值时段", "offpeak": "半价时段"}
+
+
+def _c(name: str, text: str) -> str:
+    if not sys.stdout.isatty():
+        return text
+    return f"{_ANSI[name]}{text}{_ANSI['reset']}"
+
+
+def _usage_block(model: str, window: str, tok: dict, cost: dict, cum: dict, ch: dict) -> str:
+    """Human-readable Chinese, colorized, multi-line usage block."""
+    label = _WINDOW_LABEL.get(window, window)
+    win_color = "red" if window == "peak" else "green"
+    lines = [
+        _c("cyan", "[transmymodels]") + " " + _c("bold", "用量统计"),
+        "  " + _c("gray", "模型") + ": " + _c("white", model),
+        "  " + _c("gray", "时段") + ": " + _c(win_color, f"{label}（{window}）"),
+        "  " + _c("gray", "本次 Token") + ": " + _c(
+            "yellow", f"输入 {tok['input']} · 输出 {tok['output']} · 缓存 {tok['cached']}"
+        ),
+        "  " + _c("gray", "本次消耗") + ": " + _c("green", f"¥{cost['total']:.6f}"),
+        "  " + _c("gray", "历史累计") + ": " + _c("yellow", f"¥{ch['total']:.6f}"),
+        "  " + _c("gray", "累计用量") + ": " + _c(
+            "gray", f"入 {cum['input']} · 出 {cum['output']} · 缓 {cum['cached']} · 请求 {cum['requests']}"
+        ),
+    ]
+    return "\n".join(lines)
 
 
 def _price_window(now: _dt.datetime) -> Tuple[str, Dict[str, float]]:
@@ -155,6 +191,7 @@ def _record_usage(usage_obj: Optional[dict], model: str) -> dict:
     record["cumulative"] = dict(cum)
     record["cost"]["this_request"] = {k: round(v, 6) for k, v in cost.items()}
     record["cost"]["history"] = {k: round(v, 6) for k, v in ch.items()}
+    # Structured single line (kept for log parsing / automation).
     print(
         f"[transmymodels] usage model={model} window={window} "
         f"tokens(in={tok['input']},out={tok['output']},cached={tok['cached']}) "
@@ -163,6 +200,8 @@ def _record_usage(usage_obj: Optional[dict], model: str) -> dict:
         f"req={cum['requests']})",
         flush=True,
     )
+    # Chinese colorized multi-line block.
+    print(_usage_block(model, window, tok, cost, cum, ch), flush=True)
     return record
 
 # Moonshot/Kimi uses a strict pre-2019 JSON Schema reader: a node containing
