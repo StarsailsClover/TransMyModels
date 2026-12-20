@@ -12,7 +12,7 @@
 $ErrorActionPreference = 'SilentlyContinue'
 
 # ---------- configuration ----------
-$PythonW      = 'C:\Users\Sails\AppData\Local\Programs\Python\Python314\pythonw.exe'
+$PythonExe    = 'C:\Users\Sails\AppData\Local\Programs\Python\Python314\python.exe'
 $TmmRepoDir   = 'C:\Users\Sails\Doubao\chats\2026-10-30\new-chat\transmymodels'
 $TmmHealth    = 'http://127.0.0.1:8788/health'
 $TmmPort      = 8788
@@ -60,13 +60,12 @@ function Stop-PortListener([int]$port) {
 }
 
 function Start-Tmm {
-    $out = Join-Path $LogDir 'tmm-stdout.log'
-    $err = Join-Path $LogDir 'tmm-stderr.log'
-    Start-Process -FilePath $PythonW `
-        -ArgumentList @('-m', 'transmymodels', 'serve') `
-        -WorkingDirectory $TmmRepoDir -WindowStyle Hidden `
-        -RedirectStandardOutput $out -RedirectStandardError $err
-    Write-Log "started tmm (pythonw -m transmymodels serve)"
+    # Visible console so the usage/color block stays on screen; the watchdog
+    # still (re)opens this window if tmm exits or stops answering health.
+    Start-Process -FilePath 'cmd.exe' `
+        -ArgumentList "/k `"`"$PythonExe`" -m transmymodels serve`"" `
+        -WorkingDirectory $TmmRepoDir
+    Write-Log "started tmm in visible console (python -m transmymodels serve)"
 }
 
 function Start-NewApi {
