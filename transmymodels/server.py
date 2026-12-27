@@ -150,7 +150,11 @@ def _extract_tokens(usage: dict) -> Dict[str, int]:
         or 0
     )
     cached = min(cached, prompt)
-    reasoning = int((usage.get("completion_tokens_details") or {}).get("reasoning_tokens") or 0)
+    reasoning = int(
+        (usage.get("completion_tokens_details") or {}).get("reasoning_tokens")
+        or (usage.get("output_tokens_details") or {}).get("reasoning_tokens")
+        or 0
+    )
     return {
         "input": prompt - cached,
         "output": completion,
@@ -412,6 +416,116 @@ def _should_retry_with_other_key(status_code: int, body: bytes) -> bool:
     )
 
 
+# Appended to a stalled turn to push the model back onto the tool-call loop.
+STALL_NUDGE = (
+    "Continue the unfinished task: call the next available tool now. "
+    "Do not reply with a plan or a prose summary."
+)
+
+
+def _is_responses(body: dict) -> bool:
+    return "input" in body or "output" in body
+
+
+def _steer_already(body: dict, marker: str) -> bool:
+    if marker in str(body.get("instructions") or ""):
+        return True
+    for key in ("messages", "input"):
+        seq = body.get(key)
+        if isinstance(seq, list):
+            for m in seq:
+                if isinstance(m, dict) and marker in str(m.get("content") or ""):
+                    return True
+    return False
+
+
+def _apply_steer(body: dict, steer: Optional[str]) -> None:
+    """Append the mapping's agentic-discipline system message (once per call).
+
+    Handles both the Chat shape (``messages``) and the Responses shape
+    (``instructions`` / ``input``) so Codex's responses wire API is covered.
+    """
+    if not steer:
+        return
+    marker = "autonomous coding agent loop"
+    if _steer_already(body, marker):
+        return
+    if _is_responses(body):
+        instr = body.get("instructions")
+        if isinstance(instr, str) and instr.strip():
+            body["instructions"] = instr.rstrip() + "\n" + steer
+        else:
+            inp = body.get("input")
+            if isinstance(inp, list):
+                inp.append({"role": "system", "content": steer})
+    else:
+        msgs = body.get("messages")
+        if isinstance(msgs, list):
+            msgs.append({"role": "system", "content": steer})
+
+
+def _append_nudge(body: dict) -> None:
+    if _is_responses(body):
+        inp = body.get("input")
+        if isinstance(inp, list):
+            inp.append({"role": "system", "content": STALL_NUDGE})
+    else:
+        msgs = body.get("messages")
+        if isinstance(msgs, list):
+            msgs.append({"role": "system", "content": STALL_NUDGE})
+
+
+def _responses_text(output: list) -> str:
+    parts: list[str] = []
+    for it in output:
+        if not isinstance(it, dict) or it.get("type") != "message":
+            continue
+        c = it.get("content")
+        if isinstance(c, list):
+            for seg in c:
+                if isinstance(seg, dict) and seg.get("text"):
+                    parts.append(seg["text"])
+        elif isinstance(c, str):
+            parts.append(c)
+    return " ".join(parts).strip()
+
+
+def _is_stalled(body_out: dict, body_in: dict) -> bool:
+    """A tool-bearing turn that came back as a short, reasoning-free plain text.
+
+    The agent loop stops when the assistant output carries no function_call;
+    this detects that "plan narration" signature so the non-stream path can
+    retry once. Covers both Chat and Responses response shapes.
+    """
+    if not body_in.get("tools"):
+        return False
+    if _is_responses(body_out):
+        output = body_out.get("output") or []
+        if any(isinstance(it, dict) and it.get("type") == "function_call" for it in output):
+            return False
+        if body_out.get("status") not in ("completed", None):
+            return False
+        usage = body_out.get("usage") or {}
+        completion = int(usage.get("output_tokens") or usage.get("completion_tokens") or 0)
+        reasoning = int((usage.get("output_tokens_details") or {}).get(
+            "reasoning_tokens") or (usage.get("completion_tokens_details") or {}).get("reasoning_tokens") or 0)
+        return reasoning == 0 and completion <= 120 and bool(_responses_text(output))
+    choices = body_out.get("choices") or []
+    if not choices:
+        return False
+    ch0 = choices[0]
+    msg = ch0.get("message") or {}
+    if msg.get("tool_calls"):
+        return False
+    if ch0.get("finish_reason") not in ("stop", None):
+        return False
+    usage = body_out.get("usage") or {}
+    completion = int(usage.get("completion_tokens") or usage.get("output_tokens") or 0)
+    reasoning = int((usage.get("completion_tokens_details") or {}).get("reasoning_tokens") or 0)
+    content = str(msg.get("content") or "").strip()
+    return reasoning == 0 and completion <= 120 and bool(content)
+
+
 def _wrap_ref_siblings(schema: Any) -> int:
     """Move every `$ref` with siblings into an `allOf` branch.
 
@@ -515,6 +629,7 @@ async def _proxy_upstream(
     t0 = time.perf_counter()
 
     body["model"] = mapping.upstream_model
+    _apply_steer(body, mapping.steer)
     if want_stream:
         # Ask the upstream to emit a final usage chunk so we can meter it.
         body.setdefault("stream_options", {})
@@ -531,6 +646,7 @@ async def _proxy_upstream(
     last_response: Optional[Response] = None
     last_error: Optional[str] = None
     tried = set()
+    stall_retried = False
     client = _get_client(upstream.base_url)
 
     for _ in range(len(candidates)):
@@ -576,12 +692,45 @@ async def _proxy_upstream(
             media_type = r.headers.get("content-type", "application/json")
             elapsed = time.perf_counter() - t0
             timing = {"ttfb": round(elapsed, 3), "elapsed": round(elapsed, 3)}
-            # Account for this request's tokens locally; the upstream response
-            # body is forwarded unchanged so no extra fields leak into the context.
+            body_out: Optional[dict] = None
             try:
                 body_out = r.json()
-                if isinstance(body_out, dict):
-                    meta = None
+            except Exception:
+                body_out = None
+            # Stall retry (non-stream only): a tool-bearing turn that came back as a
+            # short reasoning-free plain text. Re-send once with a nudge to push the
+            # model back onto the tool loop. Streamed turns cannot un-send chunks, so
+            # they are only recorded in the diag line.
+            if (mapping.stall_retry and not stall_retried and isinstance(body_out, dict)
+                    and _is_stalled(body_out, body)):
+                stall_retried = True
+                _append_nudge(body)
+                print(
+                    f"[transmymodels] stall turn model={mapping.routed_name} retry once",
+                    flush=True,
+                )
+                try:
+                    r = await client.post(url, json=body, headers=headers)
+                    body_out = r.json()
+                    media_type = r.headers.get("content-type", media_type)
+                    elapsed = time.perf_counter() - t0
+                    timing = {"ttfb": round(elapsed, 3), "elapsed": round(elapsed, 3)}
+                except Exception:
+                    body_out = None
+            # Account for this request's tokens locally; the upstream response
+            # body is forwarded unchanged so no extra fields leak into the context.
+            if isinstance(body_out, dict):
+                meta = None
+                if _is_responses(body_out):
+                    out = body_out.get("output") or []
+                    meta = {
+                        "finish": body_out.get("status"),
+                        "tool_call": any(
+                            isinstance(it, dict) and it.get("type") == "function_call"
+                            for it in out
+                        ),
+                    }
+                else:
                     choices = body_out.get("choices") or []
                     if choices:
                         ch0 = choices[0]
@@ -590,13 +739,11 @@ async def _proxy_upstream(
                             "finish": ch0.get("finish_reason"),
                             "tool_call": bool(msg.get("tool_calls")),
                         }
-                    _record_usage(
-                        body_out.get("usage"), mapping.upstream_model,
-                        routed_name=mapping.routed_name, source=upstream.name,
-                        price_factor=mapping.price_factor, timing=timing, meta=meta,
-                    )
-            except Exception:
-                pass
+                _record_usage(
+                    body_out.get("usage"), mapping.upstream_model,
+                    routed_name=mapping.routed_name, source=upstream.name,
+                    price_factor=mapping.price_factor, timing=timing, meta=meta,
+                )
             return Response(content=r.content, status_code=r.status_code, media_type=media_type)
 
         # Streaming: reuse the shared pool; the response (not the client) is

@@ -27,6 +27,8 @@ class ModelMapping:
     upstream_model: str          # the model id as the upstream knows it
     routed_name: str             # the name we expose on localhost
     price_factor: float = 1.0    # multiplier on the SophNet baseline rates
+    steer: Optional[str] = None  # appended agentic-discipline system message
+    stall_retry: bool = False    # retry once on a text-only "stall" turn (non-stream)
 
 
 @dataclass
@@ -85,6 +87,8 @@ def _upstream_from_dict(d: dict) -> Upstream:
                 upstream_model=m["upstream_model"],
                 routed_name=m["routed_name"],
                 price_factor=float(m.get("price_factor", 1.0)),
+                steer=m.get("steer"),
+                stall_retry=bool(m.get("stall_retry", False)),
             )
             for m in d.get("models", [])
         ],
@@ -108,6 +112,10 @@ def _model_dict(m: ModelMapping) -> dict:
     d = {"upstream_model": m.upstream_model, "routed_name": m.routed_name}
     if abs(m.price_factor - 1.0) > 1e-9:
         d["price_factor"] = round(m.price_factor, 4)
+    if m.steer:
+        d["steer"] = m.steer
+    if m.stall_retry:
+        d["stall_retry"] = True
     return d
 
 
