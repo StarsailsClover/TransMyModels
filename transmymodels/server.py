@@ -53,6 +53,7 @@ FUNCTION_CALLING_UNSUPPORTED = b"does not support function calling"
 RATES_PEAK = {"input": 2.0, "output": 8.0, "cached": 0.04}
 RATES_OFFPEAK = {"input": 1.0, "output": 4.0, "cached": 0.02}
 USAGE_PATH = CONFIG_DIR / "usage.json"
+DIAG_PATH = CONFIG_DIR / "usage_diag.jsonl"
 
 _usage_lock = Lock()
 
@@ -187,6 +188,7 @@ def _record_usage(
     source: Optional[str] = None,
     price_factor: float = 1.0,
     timing: Optional[dict] = None,
+    meta: Optional[dict] = None,
 ) -> dict:
     """Persist this request's tokens and return the record attached to the response.
 
@@ -264,15 +266,33 @@ def _record_usage(
     record["cost"]["history"] = {k: round(v, 6) for k, v in ch.items()}
     record["cost"]["model_history"] = round(model_history, 6)
 
+    try:
+        with _usage_lock:
+            with DIAG_PATH.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({
+                    "ts": now.isoformat(),
+                    "model": label,
+                    "source": source,
+                    "finish": (meta or {}).get("finish"),
+                    "tool_call": (meta or {}).get("tool_call"),
+                    "tokens": tok,
+                    "timing": timing,
+                }, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
     ttfb = timing.get("ttfb") if timing else None
     elapsed = timing.get("elapsed") if timing else None
     ttfb_text = f"{ttfb:.2f}" if ttfb is not None else "-"
     elapsed_text = f"{elapsed:.2f}" if elapsed is not None else "-"
+    finish = (meta or {}).get("finish") or "-"
+    tc = (meta or {}).get("tool_call")
+    tc_text = "yes" if tc else ("no" if tc is False else "-")
     # Structured single line (kept for log parsing / automation).
     print(
         f"[transmymodels] usage model={label} upstream={upstream_model} "
         f"source={source or '-'} window={window} factor={factor} "
-        f"ttfb={ttfb_text}s elapsed={elapsed_text}s "
+        f"ttfb={ttfb_text}s elapsed={elapsed_text}s finish={finish} toolcall={tc_text} "
         f"tokens(in={tok['input']},out={tok['output']},cached={tok['cached']}) "
         f"cost(this={cost['total']:.6f}, model={model_history:.6f}, history={ch['total']:.6f}) "
         f"cumulative(in={cum['input']},out={cum['output']},cached={cum['cached']},"
@@ -561,10 +581,19 @@ async def _proxy_upstream(
             try:
                 body_out = r.json()
                 if isinstance(body_out, dict):
+                    meta = None
+                    choices = body_out.get("choices") or []
+                    if choices:
+                        ch0 = choices[0]
+                        msg = ch0.get("message") or {}
+                        meta = {
+                            "finish": ch0.get("finish_reason"),
+                            "tool_call": bool(msg.get("tool_calls")),
+                        }
                     _record_usage(
                         body_out.get("usage"), mapping.upstream_model,
                         routed_name=mapping.routed_name, source=upstream.name,
-                        price_factor=mapping.price_factor, timing=timing,
+                        price_factor=mapping.price_factor, timing=timing, meta=meta,
                     )
             except Exception:
                 pass
@@ -618,6 +647,8 @@ async def _proxy_upstream(
 
         async def gen(resp=resp) -> AsyncGenerator[bytes, None]:
             captured: dict = {}
+            saw_tool_call = False
+            finish_reason: Optional[str] = None
             buf = b""
             t_first: Optional[float] = None
             try:
@@ -637,6 +668,13 @@ async def _proxy_upstream(
                             obj = json.loads(payload)
                             if isinstance(obj, dict) and obj.get("usage"):
                                 captured = obj["usage"]
+                            if isinstance(obj, dict):
+                                for ch0 in obj.get("choices") or []:
+                                    if ch0.get("finish_reason"):
+                                        finish_reason = ch0["finish_reason"]
+                                    delta = ch0.get("delta") or {}
+                                    if delta.get("tool_calls"):
+                                        saw_tool_call = True
                         except Exception:
                             pass
                     yield chunk
@@ -649,11 +687,12 @@ async def _proxy_upstream(
                 elapsed = time.perf_counter() - t0
                 timing = {"ttfb": round(t_first, 3) if t_first is not None else None,
                           "elapsed": round(elapsed, 3)}
+                meta = {"finish": finish_reason, "tool_call": saw_tool_call}
                 # Account locally only; do not append an extra chunk to the stream.
                 _record_usage(
                     captured or None, mapping.upstream_model,
                     routed_name=mapping.routed_name, source=upstream.name,
-                    price_factor=mapping.price_factor, timing=timing,
+                    price_factor=mapping.price_factor, timing=timing, meta=meta,
                 )
 
         return StreamingResponse(gen(), status_code=status, media_type=media_type)
