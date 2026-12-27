@@ -18,18 +18,8 @@ tests/*.json
 # Watchdog runtime logs
 scripts/logs/
 
-# One-off scripts that embed real local/upstream keys
-tests/append_keys.py
-tests/burst_16.py
-tests/burst_gateway.py
-tests/compare_handshake.py
-tests/probe_batch7.py
-tests/replace_pool_and_remap.py
-tests/_apply_replace.py
-tests/_build_candidates33.py
-tests/_probe_n0n3.py
-tests/_check_updates.py
-tests/_probe_n0n3_now.py
-tests/_probe_cache.py
-tests/prune_keys.py
-tests/drop_dead_keys.py
+# One-off scripts that embed real local/upstream keys: ignore the whole tests/
+# tree except the two key-free unit test files.
+tests/*
+!tests/test_server_retry.py
+!tests/test_moonshot_schema.py

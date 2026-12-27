@@ -72,19 +72,54 @@ def _c(name: str, text: str) -> str:
     return f"{_ANSI[name]}{text}{_ANSI['reset']}"
 
 
-def _usage_block(model: str, window: str, tok: dict, cost: dict, cum: dict, ch: dict) -> str:
+def _usage_block(
+    model: str,
+    window: str,
+    tok: dict,
+    cost: dict,
+    cum: dict,
+    ch: dict,
+    *,
+    source: Optional[str] = None,
+    upstream_model: Optional[str] = None,
+    model_history: Optional[float] = None,
+    timing: Optional[dict] = None,
+) -> str:
     """Human-readable Chinese, colorized, multi-line usage block."""
     label = _WINDOW_LABEL.get(window, window)
     win_color = "red" if window == "peak" else "green"
+    model_text = model
+    if upstream_model and upstream_model != model:
+        model_text = f"{model}  (<= {upstream_model})"
     lines = [
         _c("cyan", "[transmymodels]") + " " + _c("bold", "用量统计"),
-        "  " + _c("gray", "模型") + ": " + _c("white", model),
-        "  " + _c("gray", "时段") + ": " + _c(win_color, f"{label}（{window}）"),
+        "  " + _c("gray", "模型") + ": " + _c("white", model_text),
+    ]
+    if source:
+        lines.append("  " + _c("gray", "来源") + ": " + _c("cyan", source))
+    lines.append("  " + _c("gray", "时段") + ": " + _c(win_color, f"{label}（{window}）"))
+    if timing:
+        ttfb = timing.get("ttfb")
+        elapsed = timing.get("elapsed")
+        ttfb_text = f"{ttfb:.2f}s" if ttfb is not None else "-"
+        elapsed_text = f"{elapsed:.2f}s" if elapsed is not None else "-"
+        lines.append(
+            "  " + _c("gray", "耗时") + ": " + _c(
+                "yellow", f"首字 {ttfb_text} · 总耗时 {elapsed_text}"
+            )
+        )
+    lines += [
         "  " + _c("gray", "本次 Token") + ": " + _c(
             "yellow", f"输入 {tok['input']} · 输出 {tok['output']} · 缓存 {tok['cached']}"
         ),
         "  " + _c("gray", "本次消耗") + ": " + _c("green", f"¥{cost['total']:.6f}"),
-        "  " + _c("gray", "历史累计") + ": " + _c("yellow", f"¥{ch['total']:.6f}"),
+    ]
+    if model_history is not None:
+        lines.append(
+            "  " + _c("gray", "本模型历史消耗") + ": " + _c("yellow", f"¥{model_history:.6f}")
+        )
+    lines += [
+        "  " + _c("gray", "全局历史累计") + ": " + _c("yellow", f"¥{ch['total']:.6f}"),
         "  " + _c("gray", "累计用量") + ": " + _c(
             "gray", f"入 {cum['input']} · 出 {cum['output']} · 缓 {cum['cached']} · 请求 {cum['requests']}"
         ),
@@ -134,6 +169,7 @@ def _load_usage() -> dict:
     return {
         "cumulative": {"input": 0, "output": 0, "cached": 0, "requests": 0},
         "cost": {"input": 0.0, "output": 0.0, "cached": 0.0, "total": 0.0},
+        "by_model": {},
     }
 
 
@@ -144,18 +180,30 @@ def _save_usage(data: dict) -> None:
     )
 
 
-def _record_usage(usage_obj: Optional[dict], model: str, price_factor: float = 1.0) -> dict:
+def _record_usage(
+    usage_obj: Optional[dict],
+    upstream_model: str,
+    routed_name: Optional[str] = None,
+    source: Optional[str] = None,
+    price_factor: float = 1.0,
+    timing: Optional[dict] = None,
+) -> dict:
     """Persist this request's tokens and return the record attached to the response.
 
     ``price_factor`` multiplies the SophNet baseline rates (1.0 = baseline).
+    ``timing`` may carry ``ttfb`` (seconds to first byte) and ``elapsed`` (seconds total).
     """
     now = _dt.datetime.now()
     window, base = _price_window(now)
     factor = float(price_factor or 1.0)
     rates = {k: round(v * factor, 6) for k, v in base.items()}
+    label = routed_name or upstream_model
     record: Dict[str, Any] = {
-        "model": model,
+        "model": label,
+        "upstream_model": upstream_model,
+        "source": source,
         "window": window,
+        "timing": timing,
         "rates": {
             "input": rates["input"],
             "output": rates["output"],
@@ -166,7 +214,7 @@ def _record_usage(usage_obj: Optional[dict], model: str, price_factor: float = 1
         },
         "this_request": None,
         "cumulative": None,
-        "cost": {"this_request": None, "history": None},
+        "cost": {"this_request": None, "history": None, "model_history": None},
     }
     if not usage_obj:
         return record
@@ -191,23 +239,55 @@ def _record_usage(usage_obj: Optional[dict], model: str, price_factor: float = 1
         ch["output"] += cost["output"]
         ch["cached"] += cost["cached"]
         ch["total"] += cost["total"]
+
+        by_model = data.setdefault("by_model", {})
+        mentry = by_model.setdefault(
+            label,
+            {"requests": 0, "input": 0, "output": 0, "cached": 0,
+             "cost": {"input": 0.0, "output": 0.0, "cached": 0.0, "total": 0.0}},
+        )
+        mentry["requests"] += 1
+        mentry["input"] += tok["input"]
+        mentry["output"] += tok["output"]
+        mentry["cached"] += tok["cached"]
+        mch = mentry["cost"]
+        mch["input"] += cost["input"]
+        mch["output"] += cost["output"]
+        mch["cached"] += cost["cached"]
+        mch["total"] += cost["total"]
+        model_history = mch["total"]
         _save_usage(data)
 
     record["this_request"] = tok
     record["cumulative"] = dict(cum)
     record["cost"]["this_request"] = {k: round(v, 6) for k, v in cost.items()}
     record["cost"]["history"] = {k: round(v, 6) for k, v in ch.items()}
+    record["cost"]["model_history"] = round(model_history, 6)
+
+    ttfb = timing.get("ttfb") if timing else None
+    elapsed = timing.get("elapsed") if timing else None
+    ttfb_text = f"{ttfb:.2f}" if ttfb is not None else "-"
+    elapsed_text = f"{elapsed:.2f}" if elapsed is not None else "-"
     # Structured single line (kept for log parsing / automation).
     print(
-        f"[transmymodels] usage model={model} window={window} factor={factor} "
+        f"[transmymodels] usage model={label} upstream={upstream_model} "
+        f"source={source or '-'} window={window} factor={factor} "
+        f"ttfb={ttfb_text}s elapsed={elapsed_text}s "
         f"tokens(in={tok['input']},out={tok['output']},cached={tok['cached']}) "
-        f"cost(this={cost['total']:.6f}, history={ch['total']:.6f}) "
+        f"cost(this={cost['total']:.6f}, model={model_history:.6f}, history={ch['total']:.6f}) "
         f"cumulative(in={cum['input']},out={cum['output']},cached={cum['cached']},"
         f"req={cum['requests']})",
         flush=True,
     )
     # Chinese colorized multi-line block.
-    print(_usage_block(model, window, tok, cost, cum, ch), flush=True)
+    print(
+        _usage_block(
+            label, window, tok, cost, cum, ch,
+            source=source, upstream_model=upstream_model,
+            model_history=model_history, timing=timing,
+        ),
+        flush=True,
+    )
     return record
 
 # Moonshot/Kimi uses a strict pre-2019 JSON Schema reader: a node containing
@@ -412,6 +492,7 @@ async def _proxy_upstream(
     keys = [k.key for k in candidates]
     weights = [max(1, k.weight) for k in candidates]
     want_stream = bool(body.get("stream"))
+    t0 = time.perf_counter()
 
     body["model"] = mapping.upstream_model
     if want_stream:
@@ -473,12 +554,18 @@ async def _proxy_upstream(
                     )
                 continue
             media_type = r.headers.get("content-type", "application/json")
+            elapsed = time.perf_counter() - t0
+            timing = {"ttfb": round(elapsed, 3), "elapsed": round(elapsed, 3)}
             # Account for this request's tokens locally; the upstream response
             # body is forwarded unchanged so no extra fields leak into the context.
             try:
                 body_out = r.json()
                 if isinstance(body_out, dict):
-                    _record_usage(body_out.get("usage"), mapping.upstream_model, mapping.price_factor)
+                    _record_usage(
+                        body_out.get("usage"), mapping.upstream_model,
+                        routed_name=mapping.routed_name, source=upstream.name,
+                        price_factor=mapping.price_factor, timing=timing,
+                    )
             except Exception:
                 pass
             return Response(content=r.content, status_code=r.status_code, media_type=media_type)
@@ -532,8 +619,11 @@ async def _proxy_upstream(
         async def gen(resp=resp) -> AsyncGenerator[bytes, None]:
             captured: dict = {}
             buf = b""
+            t_first: Optional[float] = None
             try:
                 async for chunk in resp.aiter_raw():
+                    if t_first is None:
+                        t_first = time.perf_counter() - t0
                     buf += chunk
                     while b"\n" in buf:
                         line, buf = buf.split(b"\n", 1)
@@ -556,8 +646,15 @@ async def _proxy_upstream(
             finally:
                 await resp.aclose()
                 # shared client stays open; its connection returns to the pool
-            # Account locally only; do not append an extra chunk to the stream.
-            _record_usage(captured or None, mapping.upstream_model, mapping.price_factor)
+                elapsed = time.perf_counter() - t0
+                timing = {"ttfb": round(t_first, 3) if t_first is not None else None,
+                          "elapsed": round(elapsed, 3)}
+                # Account locally only; do not append an extra chunk to the stream.
+                _record_usage(
+                    captured or None, mapping.upstream_model,
+                    routed_name=mapping.routed_name, source=upstream.name,
+                    price_factor=mapping.price_factor, timing=timing,
+                )
 
         return StreamingResponse(gen(), status_code=status, media_type=media_type)
 
