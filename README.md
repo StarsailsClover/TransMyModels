@@ -199,6 +199,11 @@ GET /health
 Older configs that used a single `api_key` string are still accepted and
 treated as a single key with weight 1.
 
+Each mapping accepts an optional `price_factor` (default `1.0`) that multiplies
+the baseline per-million-token rates; e.g. `"price_factor": 0.7` prices that
+model at 70% of the baseline. The factor applies to input, output and cached
+tokens alike.
+
 ## Endpoints exposed locally
 
 - `GET  /v1/models` - every routed model

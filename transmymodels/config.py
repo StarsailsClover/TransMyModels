@@ -26,6 +26,7 @@ def _gen_local_key() -> str:
 class ModelMapping:
     upstream_model: str          # the model id as the upstream knows it
     routed_name: str             # the name we expose on localhost
+    price_factor: float = 1.0    # multiplier on the SophNet baseline rates
 
 
 @dataclass
@@ -79,7 +80,14 @@ def _upstream_from_dict(d: dict) -> Upstream:
         name=d["name"],
         base_url=d["base_url"].rstrip("/"),
         api_keys=api_keys,
-        models=[ModelMapping(**m) for m in d.get("models", [])],
+        models=[
+            ModelMapping(
+                upstream_model=m["upstream_model"],
+                routed_name=m["routed_name"],
+                price_factor=float(m.get("price_factor", 1.0)),
+            )
+            for m in d.get("models", [])
+        ],
     )
 
 
@@ -96,6 +104,13 @@ def load_config() -> Config:
     return Config(local=local, upstreams=upstreams)
 
 
+def _model_dict(m: ModelMapping) -> dict:
+    d = {"upstream_model": m.upstream_model, "routed_name": m.routed_name}
+    if abs(m.price_factor - 1.0) > 1e-9:
+        d["price_factor"] = round(m.price_factor, 4)
+    return d
+
+
 def save_config(cfg: Config) -> None:
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
     data = {
@@ -105,7 +120,7 @@ def save_config(cfg: Config) -> None:
                 "name": u.name,
                 "base_url": u.base_url,
                 "api_keys": [asdict(k) for k in u.api_keys],
-                "models": [asdict(m) for m in u.models],
+                "models": [_model_dict(m) for m in u.models],
             }
             for u in cfg.upstreams
         ],

@@ -180,16 +180,23 @@ def cmd_refresh(name: Optional[str]) -> None:
         except UpstreamError as e:
             console.print(f"[red]{u.name}: {e}[/]")
             continue
-        # Preserve existing routed names for models that still exist; default new ones.
-        existing = {m.upstream_model: m.routed_name for m in u.models}
+        # Preserve existing routed names and price factors for models that still exist.
+        existing = {m.upstream_model: m for m in u.models}
         new_mappings: List[ModelMapping] = []
         for mid in ids:
             if mid in existing:
-                routed = existing[mid]
+                old = existing[mid]
+                new_mappings.append(
+                    ModelMapping(
+                        upstream_model=mid,
+                        routed_name=old.routed_name,
+                        price_factor=old.price_factor,
+                    )
+                )
             else:
                 routed = dedupe(normalize_model_id(mid), used)
-            used.add(routed)
-            new_mappings.append(ModelMapping(upstream_model=mid, routed_name=routed))
+                used.add(routed)
+                new_mappings.append(ModelMapping(upstream_model=mid, routed_name=routed))
         u.models = new_mappings
         console.print(f"[green]{u.name}: {len(new_mappings)} models.[/]")
     save_config(cfg)

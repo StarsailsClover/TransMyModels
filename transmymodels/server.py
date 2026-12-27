@@ -144,10 +144,15 @@ def _save_usage(data: dict) -> None:
     )
 
 
-def _record_usage(usage_obj: Optional[dict], model: str) -> dict:
-    """Persist this request's tokens and return the record attached to the response."""
+def _record_usage(usage_obj: Optional[dict], model: str, price_factor: float = 1.0) -> dict:
+    """Persist this request's tokens and return the record attached to the response.
+
+    ``price_factor`` multiplies the SophNet baseline rates (1.0 = baseline).
+    """
     now = _dt.datetime.now()
-    window, rates = _price_window(now)
+    window, base = _price_window(now)
+    factor = float(price_factor or 1.0)
+    rates = {k: round(v * factor, 6) for k, v in base.items()}
     record: Dict[str, Any] = {
         "model": model,
         "window": window,
@@ -155,8 +160,9 @@ def _record_usage(usage_obj: Optional[dict], model: str) -> dict:
             "input": rates["input"],
             "output": rates["output"],
             "cached": rates["cached"],
+            "factor": factor,
             "unit": "CNY per 1M tokens",
-            "note": "off-peak: half price",
+            "note": "off-peak: half price; factor multiplies baseline",
         },
         "this_request": None,
         "cumulative": None,
@@ -193,7 +199,7 @@ def _record_usage(usage_obj: Optional[dict], model: str) -> dict:
     record["cost"]["history"] = {k: round(v, 6) for k, v in ch.items()}
     # Structured single line (kept for log parsing / automation).
     print(
-        f"[transmymodels] usage model={model} window={window} "
+        f"[transmymodels] usage model={model} window={window} factor={factor} "
         f"tokens(in={tok['input']},out={tok['output']},cached={tok['cached']}) "
         f"cost(this={cost['total']:.6f}, history={ch['total']:.6f}) "
         f"cumulative(in={cum['input']},out={cum['output']},cached={cum['cached']},"
@@ -472,7 +478,7 @@ async def _proxy_upstream(
             try:
                 body_out = r.json()
                 if isinstance(body_out, dict):
-                    _record_usage(body_out.get("usage"), mapping.upstream_model)
+                    _record_usage(body_out.get("usage"), mapping.upstream_model, mapping.price_factor)
             except Exception:
                 pass
             return Response(content=r.content, status_code=r.status_code, media_type=media_type)
@@ -551,7 +557,7 @@ async def _proxy_upstream(
                 await resp.aclose()
                 # shared client stays open; its connection returns to the pool
             # Account locally only; do not append an extra chunk to the stream.
-            _record_usage(captured or None, mapping.upstream_model)
+            _record_usage(captured or None, mapping.upstream_model, mapping.price_factor)
 
         return StreamingResponse(gen(), status_code=status, media_type=media_type)
 

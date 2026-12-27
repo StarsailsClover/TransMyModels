@@ -27,5 +27,9 @@ tests/probe_batch7.py
 tests/replace_pool_and_remap.py
 tests/_apply_replace.py
 tests/_build_candidates33.py
+tests/_probe_n0n3.py
+tests/_check_updates.py
+tests/_probe_n0n3_now.py
+tests/_probe_cache.py
 tests/prune_keys.py
 tests/drop_dead_keys.py
