@@ -193,6 +193,7 @@ def _record_usage(
     price_factor: float = 1.0,
     timing: Optional[dict] = None,
     meta: Optional[dict] = None,
+    error: Optional[str] = None,
 ) -> dict:
     """Persist this request's tokens and return the record attached to the response.
 
@@ -222,53 +223,55 @@ def _record_usage(
         "cumulative": None,
         "cost": {"this_request": None, "history": None, "model_history": None},
     }
-    if not usage_obj:
-        return record
+    zero_tok = {"input": 0, "output": 0, "cached": 0, "prompt_tokens": 0,
+                "completion_tokens": 0, "reasoning_tokens": 0}
+    tok = zero_tok
 
-    tok = _extract_tokens(usage_obj)
-    cost = {
-        "input": tok["input"] / 1e6 * rates["input"],
-        "output": tok["output"] / 1e6 * rates["output"],
-        "cached": tok["cached"] / 1e6 * rates["cached"],
-    }
-    cost["total"] = cost["input"] + cost["output"] + cost["cached"]
+    if usage_obj:
+        tok = _extract_tokens(usage_obj)
+        cost = {
+            "input": tok["input"] / 1e6 * rates["input"],
+            "output": tok["output"] / 1e6 * rates["output"],
+            "cached": tok["cached"] / 1e6 * rates["cached"],
+        }
+        cost["total"] = cost["input"] + cost["output"] + cost["cached"]
 
-    with _usage_lock:
-        data = _load_usage()
-        cum = data["cumulative"]
-        cum["input"] += tok["input"]
-        cum["output"] += tok["output"]
-        cum["cached"] += tok["cached"]
-        cum["requests"] += 1
-        ch = data["cost"]
-        ch["input"] += cost["input"]
-        ch["output"] += cost["output"]
-        ch["cached"] += cost["cached"]
-        ch["total"] += cost["total"]
+        with _usage_lock:
+            data = _load_usage()
+            cum = data["cumulative"]
+            cum["input"] += tok["input"]
+            cum["output"] += tok["output"]
+            cum["cached"] += tok["cached"]
+            cum["requests"] += 1
+            ch = data["cost"]
+            ch["input"] += cost["input"]
+            ch["output"] += cost["output"]
+            ch["cached"] += cost["cached"]
+            ch["total"] += cost["total"]
 
-        by_model = data.setdefault("by_model", {})
-        mentry = by_model.setdefault(
-            label,
-            {"requests": 0, "input": 0, "output": 0, "cached": 0,
-             "cost": {"input": 0.0, "output": 0.0, "cached": 0.0, "total": 0.0}},
-        )
-        mentry["requests"] += 1
-        mentry["input"] += tok["input"]
-        mentry["output"] += tok["output"]
-        mentry["cached"] += tok["cached"]
-        mch = mentry["cost"]
-        mch["input"] += cost["input"]
-        mch["output"] += cost["output"]
-        mch["cached"] += cost["cached"]
-        mch["total"] += cost["total"]
-        model_history = mch["total"]
-        _save_usage(data)
+            by_model = data.setdefault("by_model", {})
+            mentry = by_model.setdefault(
+                label,
+                {"requests": 0, "input": 0, "output": 0, "cached": 0,
+                 "cost": {"input": 0.0, "output": 0.0, "cached": 0.0, "total": 0.0}},
+            )
+            mentry["requests"] += 1
+            mentry["input"] += tok["input"]
+            mentry["output"] += tok["output"]
+            mentry["cached"] += tok["cached"]
+            mch = mentry["cost"]
+            mch["input"] += cost["input"]
+            mch["output"] += cost["output"]
+            mch["cached"] += cost["cached"]
+            mch["total"] += cost["total"]
+            model_history = mch["total"]
+            _save_usage(data)
 
-    record["this_request"] = tok
-    record["cumulative"] = dict(cum)
-    record["cost"]["this_request"] = {k: round(v, 6) for k, v in cost.items()}
-    record["cost"]["history"] = {k: round(v, 6) for k, v in ch.items()}
-    record["cost"]["model_history"] = round(model_history, 6)
+        record["this_request"] = tok
+        record["cumulative"] = dict(cum)
+        record["cost"]["this_request"] = {k: round(v, 6) for k, v in cost.items()}
+        record["cost"]["history"] = {k: round(v, 6) for k, v in ch.items()}
+        record["cost"]["model_history"] = round(model_history, 6)
 
     try:
         with _usage_lock:
@@ -279,6 +282,7 @@ def _record_usage(
                     "source": source,
                     "finish": (meta or {}).get("finish"),
                     "tool_call": (meta or {}).get("tool_call"),
+                    "error": error,
                     "tokens": tok,
                     "timing": timing,
                 }, ensure_ascii=False) + "\n")
@@ -796,6 +800,7 @@ async def _proxy_upstream(
             captured: dict = {}
             saw_tool_call = False
             finish_reason: Optional[str] = None
+            upstream_error: Optional[str] = None
             buf = b""
             t_first: Optional[float] = None
             try:
@@ -815,6 +820,9 @@ async def _proxy_upstream(
                             obj = json.loads(payload)
                             if isinstance(obj, dict) and obj.get("usage"):
                                 captured = obj["usage"]
+                            if isinstance(obj, dict) and obj.get("error"):
+                                e = obj["error"]
+                                upstream_error = f"{e.get('code') or e.get('type') or 'error'}: {e.get('message') or ''}"
                             if isinstance(obj, dict):
                                 for ch0 in obj.get("choices") or []:
                                     if ch0.get("finish_reason"):
@@ -826,8 +834,9 @@ async def _proxy_upstream(
                             pass
                     yield chunk
             except (httpx.ReadError, httpx.RemoteProtocolError,
-                    httpx.ReadTimeout, asyncio.CancelledError):
-                pass  # client disconnected or upstream dropped mid-stream
+                    httpx.ReadTimeout, asyncio.CancelledError) as e:
+                # client disconnected or upstream dropped mid-stream
+                upstream_error = f"{type(e).__name__}: {str(e)[:80]}"
             finally:
                 await resp.aclose()
                 # shared client stays open; its connection returns to the pool
@@ -840,6 +849,7 @@ async def _proxy_upstream(
                     captured or None, mapping.upstream_model,
                     routed_name=mapping.routed_name, source=upstream.name,
                     price_factor=mapping.price_factor, timing=timing, meta=meta,
+                    error=upstream_error,
                 )
 
         return StreamingResponse(gen(), status_code=status, media_type=media_type)
