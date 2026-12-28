@@ -226,6 +226,24 @@ def _record_usage(
     zero_tok = {"input": 0, "output": 0, "cached": 0, "prompt_tokens": 0,
                 "completion_tokens": 0, "reasoning_tokens": 0}
     tok = zero_tok
+    # Defaults for zero-usage turns (upstream sent no usage object); the block
+    # below reassigns these when usage_obj is present.
+    cost = {"input": 0.0, "output": 0.0, "cached": 0.0, "total": 0.0}
+    cum = {"input": 0, "output": 0, "cached": 0, "requests": 0}
+    ch = {"input": 0.0, "output": 0.0, "cached": 0.0, "total": 0.0}
+    model_history = 0.0
+
+    with _usage_lock:
+        data = _load_usage()
+        cum = data["cumulative"]
+        ch = data["cost"]
+        by_model = data.setdefault("by_model", {})
+        mentry = by_model.setdefault(
+            label,
+            {"requests": 0, "input": 0, "output": 0, "cached": 0,
+             "cost": {"input": 0.0, "output": 0.0, "cached": 0.0, "total": 0.0}},
+        )
+        model_history = mentry["cost"]["total"]
 
     if usage_obj:
         tok = _extract_tokens(usage_obj)
@@ -237,24 +255,15 @@ def _record_usage(
         cost["total"] = cost["input"] + cost["output"] + cost["cached"]
 
         with _usage_lock:
-            data = _load_usage()
-            cum = data["cumulative"]
             cum["input"] += tok["input"]
             cum["output"] += tok["output"]
             cum["cached"] += tok["cached"]
             cum["requests"] += 1
-            ch = data["cost"]
             ch["input"] += cost["input"]
             ch["output"] += cost["output"]
             ch["cached"] += cost["cached"]
             ch["total"] += cost["total"]
 
-            by_model = data.setdefault("by_model", {})
-            mentry = by_model.setdefault(
-                label,
-                {"requests": 0, "input": 0, "output": 0, "cached": 0,
-                 "cost": {"input": 0.0, "output": 0.0, "cached": 0.0, "total": 0.0}},
-            )
             mentry["requests"] += 1
             mentry["input"] += tok["input"]
             mentry["output"] += tok["output"]
