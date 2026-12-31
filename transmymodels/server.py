@@ -194,16 +194,30 @@ def _record_usage(
     timing: Optional[dict] = None,
     meta: Optional[dict] = None,
     error: Optional[str] = None,
+    fixed_rates: Optional[dict] = None,
 ) -> dict:
     """Persist this request's tokens and return the record attached to the response.
 
     ``price_factor`` multiplies the SophNet baseline rates (1.0 = baseline).
+    ``fixed_rates``, when present, overrides the schedule with absolute
+    input/output/cached rates per 1M tokens (fixed price, no peak/off-peak halving).
     ``timing`` may carry ``ttfb`` (seconds to first byte) and ``elapsed`` (seconds total).
     """
     now = _dt.datetime.now()
-    window, base = _price_window(now)
-    factor = float(price_factor or 1.0)
-    rates = {k: round(v * factor, 6) for k, v in base.items()}
+    if fixed_rates:
+        window = "fixed"
+        factor = 1.0
+        rates = {
+            "input": round(float(fixed_rates.get("input", 0.0)), 6),
+            "output": round(float(fixed_rates.get("output", 0.0)), 6),
+            "cached": round(float(fixed_rates.get("cached", 0.0)), 6),
+        }
+        price_note = "fixed absolute rate per 1M tokens"
+    else:
+        window, base = _price_window(now)
+        factor = float(price_factor or 1.0)
+        rates = {k: round(v * factor, 6) for k, v in base.items()}
+        price_note = "off-peak: half price; factor multiplies baseline"
     label = routed_name or upstream_model
     record: Dict[str, Any] = {
         "model": label,
@@ -217,7 +231,7 @@ def _record_usage(
             "cached": rates["cached"],
             "factor": factor,
             "unit": "CNY per 1M tokens",
-            "note": "off-peak: half price; factor multiplies baseline",
+            "note": price_note,
         },
         "this_request": None,
         "cumulative": None,
@@ -389,6 +403,43 @@ def _reenable_all() -> int:
 def _disabled_count() -> int:
     with _state_lock:
         return sum(1 for st in _key_state.values() if not st["enabled"])
+
+
+# ---------- model-level circuit state (failover chain) ----------
+# After a model fails it is held down for MODEL_COOLDOWN_SEC, then becomes
+# eligible for one half-open probe. A failed probe puts it back down for another
+# cooldown; a successful probe clears the breaker.
+MODEL_COOLDOWN_SEC = 600  # 10 minutes
+
+# Status codes that mean "this model/upstream is unhealthy right now" and
+# should move the request to the next model in the failover chain.
+FAILOVER_STATUS = {408, 409, 429, 500, 502, 503, 504}
+
+_model_state: Dict[str, dict] = {}
+_model_state_lock = Lock()
+
+
+def _model_eligible(name: str) -> bool:
+    with _model_state_lock:
+        st = _model_state.get(name)
+        if not st or st["enabled"]:
+            return True
+        return time.time() - st["disabled_at"] >= MODEL_COOLDOWN_SEC
+
+
+def _model_down(name: str) -> None:
+    with _model_state_lock:
+        _model_state[name] = {"enabled": False, "disabled_at": time.time()}
+
+
+def _model_up(name: str) -> None:
+    with _model_state_lock:
+        _model_state.pop(name, None)
+
+
+def _model_down_count() -> int:
+    with _model_state_lock:
+        return sum(1 for st in _model_state.values() if not st["enabled"])
 
 
 # base_url -> shared AsyncClient (keep-alive pool). Auth headers are passed
@@ -619,15 +670,19 @@ def _resolve(cfg: Config, routed_name: str) -> Optional[Tuple[Upstream, ModelMap
     return None
 
 
-async def _proxy_upstream(
+async def _proxy_one(
     cfg: Config,
     upstream: Upstream,
     mapping: ModelMapping,
     path: str,
     body: dict,
     request: Request,
-) -> Response:
-    """Forward with automatic key failover on 401/403.
+) -> Tuple[Response, Optional[str]]:
+    """Forward to one upstream model, with key-level failover inside.
+
+    Returns ``(response, failure)``. ``failure`` is ``None`` on a healthy
+    response; otherwise it is a short reason string the caller uses to move to
+    the next model in the failover chain.
 
     Non-streaming: short-lived httpx client per attempt.
     Streaming: the httpx client and upstream response are owned by the
@@ -657,6 +712,7 @@ async def _proxy_upstream(
     accept = request.headers.get("accept", "application/json")
 
     last_response: Optional[Response] = None
+    last_status: Optional[int] = None
     last_error: Optional[str] = None
     tried = set()
     stall_retried = False
@@ -682,25 +738,35 @@ async def _proxy_upstream(
             except httpx.HTTPError as e:
                 # transient network/upstream issue for this key; try another one
                 last_error = f"{type(e).__name__}: {str(e)[:80]}"
+                last_status = 0
                 print(
                     f"[transmymodels] key ...{chosen[-6:]} model={mapping.upstream_model} "
                     f"NET {last_error}", flush=True,
                 )
                 continue
+            last_response = Response(
+                content=r.content,
+                status_code=r.status_code,
+                media_type=r.headers.get("content-type", "application/json"),
+            )
+            last_status = r.status_code
+            if r.status_code in KEY_BAD_STATUS:
+                _disable_key(chosen)
+                last_error = f"HTTP {r.status_code}"
+                print(
+                    f"[transmymodels] key ...{chosen[-6:]} model={mapping.upstream_model} "
+                    f"disabled HTTP {r.status_code}", flush=True,
+                )
+                continue
+            if r.status_code in FAILOVER_STATUS:
+                last_error = f"HTTP {r.status_code}"
+                print(
+                    f"[transmymodels] key ...{chosen[-6:]} model={mapping.upstream_model} "
+                    f"HTTP {r.status_code} upstream unhealthy, retry other key", flush=True,
+                )
+                continue
+            # capability-shaped 400: retry another key, but stay terminal for the model
             if _should_retry_with_other_key(r.status_code, r.content):
-                if r.status_code in KEY_BAD_STATUS:
-                    _disable_key(chosen)
-                    last_error = f"HTTP {r.status_code}"
-                    print(
-                        f"[transmymodels] key ...{chosen[-6:]} model={mapping.upstream_model} "
-                        f"disabled HTTP {r.status_code}", flush=True,
-                    )
-                else:
-                    last_response = Response(
-                        content=r.content,
-                        status_code=r.status_code,
-                        media_type=r.headers.get("content-type", "application/json"),
-                    )
                 continue
             media_type = r.headers.get("content-type", "application/json")
             elapsed = time.perf_counter() - t0
@@ -725,11 +791,24 @@ async def _proxy_upstream(
                 try:
                     r = await client.post(url, json=body, headers=headers)
                     body_out = r.json()
+                    last_response = Response(
+                        content=r.content, status_code=r.status_code, media_type=media_type,
+                    )
+                    last_status = r.status_code
                     media_type = r.headers.get("content-type", media_type)
                     elapsed = time.perf_counter() - t0
                     timing = {"ttfb": round(elapsed, 3), "elapsed": round(elapsed, 3)}
                 except Exception:
                     body_out = None
+                    last_status = 0
+                # A failed stall-retry still counts as an upstream/key failure.
+                if last_status in KEY_BAD_STATUS:
+                    _disable_key(chosen)
+                    last_error = f"HTTP {last_status}"
+                    continue
+                if last_status in FAILOVER_STATUS:
+                    last_error = f"HTTP {last_status}"
+                    continue
             # Account for this request's tokens locally; the upstream response
             # body is forwarded unchanged so no extra fields leak into the context.
             if isinstance(body_out, dict):
@@ -756,8 +835,9 @@ async def _proxy_upstream(
                     body_out.get("usage"), mapping.upstream_model,
                     routed_name=mapping.routed_name, source=upstream.name,
                     price_factor=mapping.price_factor, timing=timing, meta=meta,
+                    fixed_rates=mapping.rates,
                 )
-            return Response(content=r.content, status_code=r.status_code, media_type=media_type)
+            return last_response, None
 
         # Streaming: reuse the shared pool; the response (not the client) is
         # released back to the pool when the stream ends or the client disconnects.
@@ -769,36 +849,41 @@ async def _proxy_upstream(
                 httpx.PoolTimeout) as e:
             # upstream hung / dropped before response headers; try another key
             last_error = f"{type(e).__name__}: {str(e)[:80]}"
+            last_status = 0
             print(
                 f"[transmymodels] key ...{chosen[-6:]} model={mapping.upstream_model} "
                 f"STREAM NET {last_error}", flush=True,
             )
             continue
 
-        if resp.status_code in KEY_BAD_STATUS or resp.status_code == 400:
+        response_body: Optional[bytes] = None
+        if resp.status_code in KEY_BAD_STATUS or resp.status_code in FAILOVER_STATUS or resp.status_code == 400:
             response_body = await resp.aread()
             media_type = resp.headers.get("content-type", "application/json")
+            last_response = Response(
+                content=response_body, status_code=resp.status_code, media_type=media_type,
+            )
+            last_status = resp.status_code
+            if resp.status_code in KEY_BAD_STATUS:
+                _disable_key(chosen)
+                last_error = f"HTTP {resp.status_code}"
+                await resp.aclose()
+                continue
+            if resp.status_code in FAILOVER_STATUS:
+                last_error = f"HTTP {resp.status_code}"
+                print(
+                    f"[transmymodels] key ...{chosen[-6:]} model={mapping.upstream_model} "
+                    f"STREAM HTTP {resp.status_code} unhealthy, retry other key", flush=True,
+                )
+                await resp.aclose()
+                continue
+            # capability-shaped 400: retry another key; other 400s are terminal
             if _should_retry_with_other_key(resp.status_code, response_body):
-                if resp.status_code in KEY_BAD_STATUS:
-                    _disable_key(chosen)
-                    last_error = f"HTTP {resp.status_code}"
-                else:
-                    last_response = Response(
-                        content=response_body,
-                        status_code=resp.status_code,
-                        media_type=media_type,
-                    )
                 await resp.aclose()
                 continue
             if resp.status_code == 400:
                 await resp.aclose()
-                return Response(
-                    content=response_body,
-                    status_code=resp.status_code,
-                    media_type=media_type,
-                )
-            _disable_key(chosen)
-            last_error = f"HTTP {resp.status_code}"
+                return last_response, None
             await resp.aclose()
             continue
 
@@ -858,15 +943,63 @@ async def _proxy_upstream(
                     captured or None, mapping.upstream_model,
                     routed_name=mapping.routed_name, source=upstream.name,
                     price_factor=mapping.price_factor, timing=timing, meta=meta,
-                    error=upstream_error,
+                    error=upstream_error, fixed_rates=mapping.rates,
                 )
 
-        return StreamingResponse(gen(), status_code=status, media_type=media_type)
+        return StreamingResponse(gen(), status_code=status, media_type=media_type), None
 
-    return last_response or JSONResponse(
+    if last_response is not None:
+        if last_status in KEY_BAD_STATUS or last_status in FAILOVER_STATUS:
+            return last_response, last_error or f"HTTP {last_status}"
+        return last_response, None
+    return JSONResponse(
         {"error": {"message": "all upstream keys failed",
                    "detail": last_error or "see server log"}},
         status_code=502,
+    ), last_error or "all upstream keys failed"
+
+
+async def _proxy_chain(
+    cfg: Config,
+    chain: List[Tuple[str, Upstream, ModelMapping]],
+    path: str,
+    body: dict,
+    request: Request,
+) -> Response:
+    """Walk a model-level failover chain, honoring per-model circuit breakers.
+
+    Each entry is ``(routed_name, upstream, mapping)``. A model that failed
+    recently is skipped until its cooldown elapses (half-open probe). On a
+    healthy response the breaker for that model is cleared; on failure it is
+    held down for another cooldown window and the next entry is tried.
+    """
+    last: Optional[Response] = None
+    last_failure: Optional[str] = None
+    for name, upstream, mapping in chain:
+        if not _model_eligible(name):
+            print(
+                f"[transmymodels] failover: model {name} in cooldown "
+                f"({MODEL_COOLDOWN_SEC}s), skipping", flush=True,
+            )
+            continue
+        resp, failure = await _proxy_one(cfg, upstream, mapping, path, body, request)
+        if failure is None:
+            _model_up(name)
+            return resp
+        _model_down(name)
+        last = resp
+        last_failure = failure
+        print(
+            f"[transmymodels] failover: {name} failed ({failure}); "
+            f"moving to next model in chain", flush=True,
+        )
+
+    if last is not None:
+        return last
+    return JSONResponse(
+        {"error": {"message": "all models in failover chain failed",
+                   "detail": last_failure or "see server log"}},
+        status_code=503,
     )
 
 
@@ -920,6 +1053,7 @@ async def health(request: Request):
         "ok": True,
         "upstreams": len(cfg.upstreams),
         "disabled_keys": _disabled_count(),
+        "disabled_models": _model_down_count(),
     }
 
 
@@ -944,8 +1078,17 @@ async def _handle_chat(request: Request, path: str):
             status_code=404,
         )
 
-    upstream, mapping = resolved
-    return await _proxy_upstream(cfg, upstream, mapping, path, body, request)
+    _, mapping = resolved
+    chain: List[Tuple[str, Upstream, ModelMapping]] = []
+    seen: set = set()
+    for name in [routed, *mapping.failover]:
+        if name in seen:
+            continue
+        entry = _resolve(cfg, name)
+        if entry is not None:
+            chain.append((name, entry[0], entry[1]))
+            seen.add(name)
+    return await _proxy_chain(cfg, chain, path, body, request)
 
 
 @app.post("/v1/chat/completions")

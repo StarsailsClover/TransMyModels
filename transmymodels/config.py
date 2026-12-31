@@ -29,6 +29,13 @@ class ModelMapping:
     price_factor: float = 1.0    # multiplier on the SophNet baseline rates
     steer: Optional[str] = None  # appended agentic-discipline system message
     stall_retry: bool = False    # retry once on a text-only "stall" turn (non-stream)
+    # Fixed absolute rates (per 1M tokens, CNY). When present, this model is
+    # billed at these rates directly and ignores the peak/off-peak half-price
+    # schedule. Keys: input / output / cached.
+    rates: Optional[Dict[str, float]] = None
+    # Ordered list of routed names to try after this model fails (model-level
+    # failover chain). Each entry must resolve to another configured mapping.
+    failover: List[str] = field(default_factory=list)
 
 
 @dataclass
@@ -89,6 +96,8 @@ def _upstream_from_dict(d: dict) -> Upstream:
                 price_factor=float(m.get("price_factor", 1.0)),
                 steer=m.get("steer"),
                 stall_retry=bool(m.get("stall_retry", False)),
+                rates=m.get("rates"),
+                failover=list(m.get("failover") or []),
             )
             for m in d.get("models", [])
         ],
@@ -116,6 +125,10 @@ def _model_dict(m: ModelMapping) -> dict:
         d["steer"] = m.steer
     if m.stall_retry:
         d["stall_retry"] = True
+    if m.rates:
+        d["rates"] = {k: round(float(v), 6) for k, v in m.rates.items()}
+    if m.failover:
+        d["failover"] = list(m.failover)
     return d
 
 
